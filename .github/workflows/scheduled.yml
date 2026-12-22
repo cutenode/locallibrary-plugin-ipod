@@ -1,0 +1,229 @@
+name: Scheduled
+
+# The slow suites, weekly and on demand (Actions > Scheduled > Run workflow, on any branch), so pull
+# requests only wait for ci.yml's quick checks, as localnetwork's locallibrary-scheduled.yml and
+# repo-scheduled.yml do: fuzzing, the Hegel property tests on fresh inputs, the plugin against
+# localnetwork's main (protocol.yml), a release build of every target (release-build.yml, publishing
+# nothing), RustSec advisories published between pushes, the links to other sites, and zizmor's
+# online audits. A failed weekly run opens an issue, or comments on the one still open, and the next
+# run that passes closes it.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NEXTEST_PROFILE: ci
+
+# Explicitly bash, which turns pipefail on: a failure piped into tee or jq fails the step.
+defaults:
+  run:
+    shell: bash
+
+# Pinned the same way as ci.yml.
+jobs:
+  # Whether the crate exists yet (a Cargo.toml at the root): the Rust suites wait for it.
+  crate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      exists: ${{ steps.crate.outputs.exists }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: crate
+        run: echo "exists=$([ -f Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  # Every cargo-fuzz target in fuzz/ for ten minutes, from the corpus the last run kept and the
+  # seeds in fuzz/seeds/<target>/. A crash fails the job and uploads its input. The corpus is cut down
+  # to the inputs that each add coverage, and kept for the next run, even when a target crashed.
+  fuzz:
+    needs: crate
+    if: needs.crate.outputs.exists == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SECONDS_EACH: 600
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pinned toolchain for cargo-fuzz's own build, and nightly for the targets (libFuzzer's
+      # instrumentation and the sanitizer need it), pinned as localnetwork pins it.
+      - run: |
+          rustup toolchain install && rustup toolchain install nightly-2026-12-17 --profile minimal --component rust-src
+          rustup toolchain link fuzz-nightly "$(rustc +nightly-2026-12-17 --print sysroot)"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-fuzz@0.13.2
+          fallback: cargo-install
+      # Each run saves under its own key, and the next run restores the newest.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz every target
+        run: |
+          cargo +fuzz-nightly fuzz build
+          mapfile -t targets < <(cargo fuzz list)
+          if [ ${#targets[@]} -eq 0 ]; then
+            echo "::error::cargo fuzz list names no targets"
+            exit 1
+          fi
+          status=0
+          for target in "${targets[@]}"; do
+            mkdir -p "fuzz/seeds/$target"
+            cargo +fuzz-nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+              -create_missing_dirs=1 -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=2048 ||
+              { echo "::error::fuzz target $target crashed: its input is in the fuzz-artifacts artifact"; status=1; }
+          done
+          exit "$status"
+      - if: ${{ !cancelled() }}
+        run: cargo fuzz list | while read -r target; do cargo +fuzz-nightly fuzz cmin "$target" "fuzz/corpus/$target"; done
+      - if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  # The Hegel property tests over and over for 20 minutes, on fresh inputs (CI derandomizes them), with
+  # the failing examples kept between runs to replay first.
+  hegel:
+    needs: crate
+    if: needs.crate.outputs.exists == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HEGEL_DERANDOMIZE: "false"
+      HEGEL_DATABASE: ${{ github.workspace }}/.hegel
+      HEGEL_STOP_ON_FIRST_FAILURE: "false"
+      NEXTEST_PROFILE: hegel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-nextest@0.9.148
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .hegel
+          key: hegel-${{ github.run_id }}
+          restore-keys: hegel-
+      - run: cargo nextest run --locked --no-fail-fast --stress-duration 20m
+      - if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .hegel
+          key: hegel-${{ github.run_id }}
+
+  protocol:
+    needs: crate
+    if: needs.crate.outputs.exists == 'true'
+    uses: ./.github/workflows/protocol.yml
+    with:
+      ref: main
+
+  release:
+    needs: crate
+    if: needs.crate.outputs.exists == 'true'
+    uses: ./.github/workflows/release-build.yml
+
+  advisories:
+    needs: crate
+    if: needs.crate.outputs.exists == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny --locked check advisories
+
+  links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .lycheecache
+          key: lychee-${{ github.run_id }}
+          restore-keys: lychee-
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --include-fragments --no-progress --exclude-loopback --exclude-private
+            --cache --max-cache-age 7d --cache-exclude-status 400..
+            './**/*.md'
+
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: zizmor@1.31.1
+      - run: zizmor --format github --config .github/zizmor.yml .github
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # On the weekly run: the open `scheduled-failure` issue gets a comment naming what failed, or is
+  # opened, and a run where nothing failed closes it (localnetwork's tracking-issue action). Runs
+  # started by hand leave it alone.
+  report:
+    needs: [fuzz, hegel, protocol, release, advisories, links, zizmor]
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - id: failed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")
+          echo "resolved=$([ -z "$failed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ -n "$failed" ]; then
+            echo "body=The weekly run $RUN failed: $failed." >> "$GITHUB_OUTPUT"
+          fi
+          echo "closing=The weekly run $RUN passed." >> "$GITHUB_OUTPUT"
+      - uses: cutenode/localnetwork/.github/actions/tracking-issue@883978813b843945be8bb9482fd642a573762971
+        with:
+          label: scheduled-failure
+          title: Weekly scheduled run failed
+          resolved: ${{ steps.failed.outputs.resolved }}
+          closing: ${{ steps.failed.outputs.closing }}
+          body: ${{ steps.failed.outputs.body }}

@@ -1,0 +1,22 @@
+# CI's runs (NEXTEST_PROFILE=ci in the workflows). A test that hangs fails after ten minutes,
+# where it would otherwise hold its job until the job's timeout and leave no record of which test
+# it was.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Every test's time and result, for the workflows to upload: target/nextest/ci/junit.xml.
+[profile.ci.junit]
+path = "junit.xml"
+
+# The Hegel property tests alone, which are the tests named `prop_*`: `cargo hegel-coverage` and
+# the scheduled workflow's hegel job run them. Over the ci profile, so they keep its limits and
+# junit.xml.
+[profile.hegel]
+inherits = "ci"
+default-filter = 'test(/(^|::)prop_\w+$/)'
+
+# The plugin protocol's tests talk over pipes: a broken peer would leave one waiting forever for a
+# message, so it fails after a minute and a half instead.
+[[profile.default.overrides]]
+filter = 'all()'
+slow-timeout = { period = "30s", terminate-after = 3 }

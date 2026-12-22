@@ -1,0 +1,47 @@
+# Git hooks: `brew install lefthook`, then `lefthook install` once. Each check that needs a tool
+# is skipped without it; CI runs them all anyway (CONTRIBUTING.md#checks).
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rustfmt
+      glob: '*.rs'
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
+    - name: typos
+      skip:
+        - run: '! command -v typos > /dev/null'
+      run: typos --force-exclude {staged_files}
+    - name: taplo
+      glob: '*.toml'
+      skip:
+        - run: '! command -v taplo > /dev/null'
+      run: taplo fmt {staged_files}
+      stage_fixed: true
+    # Leftover conflict markers and whitespace errors in every staged file, against HEAD, after the
+    # formatters.
+    - name: conflict markers and whitespace
+      run: git diff HEAD --check -- {staged_files}
+
+pre-push:
+  jobs:
+    # Nothing else here compiles what's behind cfg(windows); CI runs the same command. Skipped
+    # without the target: `rustup target add x86_64-pc-windows-gnu`.
+    - name: clippy for Windows
+      glob:
+        - '*.rs'
+        - '*.toml'
+        - Cargo.lock
+        - '.cargo/**'
+      skip:
+        - run: '! rustup target list --installed | grep -q x86_64-pc-windows-gnu'
+      run: cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+
+# Conventional Commits (committed.toml), as CI checks each pull request's commits. Skipped without
+# committed (`brew install committed`).
+commit-msg:
+  jobs:
+    - name: committed
+      skip:
+        - merge
+        - run: '! command -v committed > /dev/null'
+      run: committed --commit-file {1}

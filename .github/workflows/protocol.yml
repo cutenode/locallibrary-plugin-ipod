@@ -1,0 +1,89 @@
+name: Protocol
+
+# The plugin against a localnetwork commit: its tests and clippy against that commit's loclib-plugin
+# (and the other loclib crates it uses), then `locallibrary plugin try`, from the same commit, on its
+# program and manifest: the program has to answer `hello` and `describe` as the manifest says, with a
+# protocol range locallibrary takes. localnetwork's plugin protocol has had breaking minors, so
+# scheduled.yml runs this weekly against main, where a break shows before a locallibrary release
+# ships it, and release.yml against the commit Cargo.lock pins before it publishes.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The localnetwork commit or branch, or `locked` for the one Cargo.lock pins.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NEXTEST_PROFILE: ci
+
+# Explicitly bash, which turns pipefail on: a failure piped into tee or jq fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REF: ${{ inputs.ref }}
+      LOCALNETWORK: ${{ github.workspace }}/../localnetwork
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-nextest@0.9.148
+      # Beside the checkout, so it's no part of the plugin's package. A shallow clone of the one commit.
+      - name: Fetch localnetwork
+        run: |
+          if [ "$REF" = locked ]; then
+            ref=$(cargo metadata --format-version 1 --locked | jq -r '[.packages[].source // empty | select(startswith("git+https://github.com/cutenode/localnetwork"))][0] | split("#")[1]')
+          else
+            ref=$REF
+          fi
+          git init -q "$LOCALNETWORK"
+          git -C "$LOCALNETWORK" fetch -q --depth 1 https://github.com/cutenode/localnetwork "$ref"
+          git -C "$LOCALNETWORK" checkout -q FETCH_HEAD
+          echo "::notice title=localnetwork::$(git -C "$LOCALNETWORK" log -1 --format='%H %s')"
+      # Every crate the plugin takes from localnetwork, from that checkout instead, so the lockfile
+      # moves with it (no --locked below). Cargo leaves a patch whose version doesn't meet
+      # Cargo.toml's requirement unused, with a warning, and builds the pinned one instead, which would
+      # hide a break: that fails here.
+      - if: inputs.ref != 'locked'
+        name: Build against that commit
+        run: |
+          dirs=$(cargo metadata --no-deps --format-version 1 --manifest-path "$LOCALNETWORK/Cargo.toml" | jq -c '[.packages[] | {key: .name, value: (.manifest_path | rtrimstr("/Cargo.toml"))}] | from_entries')
+          {
+            echo '[patch."https://github.com/cutenode/localnetwork"]'
+            cargo metadata --format-version 1 | jq -r --argjson dirs "$dirs" '
+              [.packages[] | select(.source // "" | startswith("git+https://github.com/cutenode/localnetwork")) | .name] | unique[]
+              | "\(.) = { path = \($dirs[.] | tojson) }"'
+          } | tee -a .cargo/config.toml
+          unpatched=$(cargo metadata --format-version 1 | jq -r '[.packages[] | select(.source // "" | startswith("git+https://github.com/cutenode/localnetwork")) | "\(.name) \(.version)"] | join(", ")')
+          if [ -n "$unpatched" ]; then
+            echo "::error file=Cargo.toml::localnetwork's $REF doesn't meet Cargo.toml's requirements for $unpatched: raise them"
+            exit 1
+          fi
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo nextest run --no-fail-fast
+      # locallibrary without its default features (no player, no account) has `plugin try` and
+      # builds without ALSA's headers.
+      - run: cargo build --bins
+      - run: cargo build --manifest-path "$LOCALNETWORK/Cargo.toml" --locked -p locallibrary --no-default-features
+      - name: locallibrary plugin try
+        run: |
+          program=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[0].targets[] | select(.kind == ["bin"]) | .name][0] // empty')
+          if [ -z "$program" ]; then
+            echo "::error file=Cargo.toml::No program: a plugin installed from a release runs a binary target"
+            exit 1
+          fi
+          "$LOCALNETWORK/target/debug/locallibrary" plugin try locallibrary-plugin.json "target/debug/$program"

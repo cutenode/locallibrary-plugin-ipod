@@ -1,0 +1,70 @@
+name: Release build
+
+# The plugin's program for each computer locallibrary releases for (localnetwork's
+# dist-workspace.toml targets), as `locallibrary plugin install` takes it: one bare executable per
+# target, at most 16 MiB (ADR 0008 in localnetwork). release.yml publishes them; scheduled.yml builds
+# them weekly, publishing nothing, so a change that breaks a target shows before a release.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # What locallibrary takes for one program (a release's blob artifact).
+  MAX_BYTES: 16777216
+
+# Explicitly bash, which turns pipefail on (on Windows too).
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # The oldest Ubuntu runner, for the oldest glibc the program needs (locallibrary's Linux
+          # builds are glibc only).
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add "$TARGET"
+      - run: cargo build --release --locked --bins --target "$TARGET"
+      - name: Name it for its target
+        run: |
+          program=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '[.packages[0].targets[] | select(.kind == ["bin"]) | .name][0] // empty')
+          if [ -z "$program" ]; then
+            echo "::error file=Cargo.toml::No program: a plugin installed from a release runs a binary target"
+            exit 1
+          fi
+          ext=
+          if [[ $TARGET == *windows* ]]; then ext=.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/$program$ext" "dist/$program-$TARGET$ext"
+          bytes=$(wc -c < "dist/$program-$TARGET$ext")
+          echo "$program-$TARGET$ext: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$bytes" -gt "$MAX_BYTES" ]; then
+            echo "::error::$program-$TARGET$ext is $bytes bytes, over the $MAX_BYTES locallibrary installs"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: dist/
+          retention-days: 7

@@ -1,0 +1,11 @@
+# Hegel's settings for the property tests (hegeltest reads the first hegel.toml above a test's
+# working directory). CI's own profile already leaves out the too_slow health check, which counts
+# the test body's time along with generating its inputs, so a busy laptop fails properties CI
+# passes. Local runs leave it out too, so they fail on what CI fails on.
+[profiles.development]
+suppress_health_check = ["too_slow"]
+
+# On CI, every failing test case prints its draws and its panic as it runs. Otherwise a failure
+# that doesn't happen again when Hegel replays it prints neither.
+[profiles.ci]
+verbosity = "verbose"

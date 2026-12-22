@@ -1,0 +1,11 @@
+# `taplo fmt` fixes the TOML files and `taplo fmt --check` checks them, as CI does.
+include = ["**/*.toml"]
+exclude = ["**/target/**"]
+
+[formatting]
+column_width = 120
+indent_string = "    "
+align_comments = false
+array_auto_collapse = false
+array_auto_expand = false
+allowed_blank_lines = 2
