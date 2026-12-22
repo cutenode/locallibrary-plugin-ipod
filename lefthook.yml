@@ -44,4 +44,4 @@ commit-msg:
       skip:
         - merge
         - run: '! command -v committed > /dev/null'
-      run: committed --commit-file {1}
+      run: head -n 1 {1} | grep -qE '^[Rr]evert ' || committed --commit-file {1}

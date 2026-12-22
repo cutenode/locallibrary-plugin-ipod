@@ -377,8 +377,8 @@ jobs:
           jobSummary: false
 
   # Each commit a pull request adds follows Conventional Commits (committed.toml), as main's history
-  # does. Merges of main into the branch are skipped, as commitlint skips them in localnetwork
-  # (committed alone would check them too).
+  # does. Merges and git's `Revert "..."` commits are skipped, as commitlint skips them in
+  # localnetwork (committed alone would check them too).
   commits:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.draft != 'true'
@@ -399,6 +399,7 @@ jobs:
         run: |
           failed=0
           for sha in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if [[ $(git log -1 --format=%s "$sha") == [Rr]"evert "* ]]; then continue; fi
             if ! git log -1 --format=%B "$sha" | committed --commit-file -; then
               echo "::error::$sha: $(git log -1 --format=%s "$sha")"
               failed=1

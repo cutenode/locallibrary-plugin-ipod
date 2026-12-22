@@ -1,6 +1,6 @@
 # Commit messages follow Conventional Commits, `type(scope): summary`, as localnetwork's
 # commitlint (@commitlint/config-conventional) holds them, with no length limits. CI and the
-# commit-msg hook skip merge commits, as commitlint does.
+# commit-msg hook skip merges and git's `Revert "..."` commits, as commitlint does.
 style = "conventional"
 allowed_types = ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]
 subject_length = 0
