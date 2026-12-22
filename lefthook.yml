@@ -25,7 +25,7 @@ pre-commit:
 pre-push:
   jobs:
     # Nothing else here compiles what's behind cfg(windows); CI runs the same command. Skipped
-    # without the target: `rustup target add x86_64-pc-windows-gnu`.
+    # without the crate, or without the target: `rustup target add x86_64-pc-windows-gnu`.
     - name: clippy for Windows
       glob:
         - '*.rs'
@@ -33,6 +33,7 @@ pre-push:
         - Cargo.lock
         - '.cargo/**'
       skip:
+        - run: '[ ! -f Cargo.toml ]'
         - run: '! rustup target list --installed | grep -q x86_64-pc-windows-gnu'
       run: cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
 
