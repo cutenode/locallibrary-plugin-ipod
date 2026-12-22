@@ -1,0 +1,79 @@
+name: Release
+
+# A tag `vX.Y.Z` on main publishes a GitHub Release of that version: the program for each target
+# (release-build.yml), locallibrary-plugin.json and their SHA-256 sums. First it checks the tag is
+# the crate's and the manifest's version, and that the program passes `locallibrary plugin try` from
+# the localnetwork commit Cargo.lock pins (protocol.yml). CONTRIBUTING.md#releasing has the steps,
+# with what's left to do by hand: publishing the software.release records `plugin install` reads.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# One release at a time, and never cancelled halfway through publishing.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# Explicitly bash, which turns pipefail on: a failure piped into tee or jq fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')
+          manifest=$(jq -r .version locallibrary-plugin.json)
+          if [ "$TAG" != "v$crate" ] || [ "$TAG" != "v$manifest" ]; then
+            echo "::error::$TAG, but Cargo.toml says $crate and locallibrary-plugin.json $manifest"
+            exit 1
+          fi
+
+  protocol:
+    needs: version
+    uses: ./.github/workflows/protocol.yml
+    with:
+      ref: locked
+
+  build:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+
+  publish:
+    needs: [protocol, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # The release and its files.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cp locallibrary-plugin.json dist/
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          prerelease=()
+          if [[ $TAG == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${prerelease[@]}" dist/*

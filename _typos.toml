@@ -1,0 +1,9 @@
+# typos (crate-ci/typos). en-us flags British spellings too.
+[default]
+locale = "en-us"
+
+[files]
+extend-exclude = [
+    # Fuzzing seeds are binary iTunesDB pieces.
+    "fuzz/seeds/",
+]

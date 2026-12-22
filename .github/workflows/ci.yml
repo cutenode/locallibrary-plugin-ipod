@@ -1,0 +1,428 @@
+name: CI
+
+# Every pull request, merge queue group and push to main runs this one workflow, and "CI passed"
+# (the check the ruleset requires) fails when a job it needs failed, or was skipped with work to do.
+# It follows localnetwork's ci.yml and locallibrary-ci.yml, scaled to one crate: format, clippy for
+# this platform and for Windows, cargo-shear, the tests under coverage with the thresholds in
+# .cargo/config.toml, the Hegel property tests' own coverage, every changed line covered, the
+# oldest supported Rust, cargo-deny, CodeQL, the workflow lint, spelling and links, and Conventional
+# Commits. macOS and Windows run the tests in the merge queue, or on a pull request with the `all-os`
+# label (from the next push). The slow suites (fuzzing, Hegel on fresh inputs, the build against
+# localnetwork's main, a release build) are in scheduled.yml.
+#
+# The Rust jobs run once the crate exists (a Cargo.toml at the root), and skip on a pull request that
+# only changes Markdown.
+on:
+  push:
+    branches: [main]
+  # The default types, and ready_for_review for a draft's first run (see the changes job).
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run for the push before it. On main a run finishes:
+# what it caches is what the next pull request restores.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # nextest's `ci` profile (.config/nextest.toml): a time limit for every test, and a JUnit file.
+  NEXTEST_PROFILE: ci
+
+# Explicitly bash, which turns pipefail on: a failure piped into tee or jq fails the step.
+defaults:
+  run:
+    shell: bash
+
+# Actions are pinned to the commits localnetwork pins them to (Dependabot keeps them current, see
+# .github/dependabot.yml). Every job builds with the toolchain rust-toolchain.toml pins: `rustup
+# toolchain install` with no arguments installs it, with clippy and rustfmt.
+jobs:
+  # Which jobs have work to do, one output each, named as the job with `_` for `-` so "CI passed"
+  # can tell a job skipped with work to do from one with none. A draft checks nothing until it's
+  # marked ready for review, and `draft` tells passed it skipped the work.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.scope.outputs.rust }}
+      clippy_windows: ${{ steps.scope.outputs.rust }}
+      coverage: ${{ steps.scope.outputs.rust }}
+      msrv: ${{ steps.scope.outputs.rust }}
+      deny: ${{ steps.scope.outputs.rust }}
+      other_os: ${{ steps.scope.outputs.other_os }}
+      crate: ${{ steps.scope.outputs.crate }}
+      draft: ${{ steps.scope.outputs.draft }}
+    steps:
+      # The merge commit and the base it sits on, to see what a pull request changes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
+          ALL_OS: ${{ contains(github.event.pull_request.labels.*.name, 'all-os') }}
+        run: |
+          crate=false
+          if [ -f Cargo.toml ]; then crate=true; fi
+          rust=$crate
+          # A pull request that changes only Markdown builds nothing.
+          if [ "$crate" = true ] && [ "$EVENT" = pull_request ] && ! grep -qv '\.md$' < <(git diff --name-only HEAD^1 HEAD); then
+            rust=false
+          fi
+          other_os=false
+          if [ "$rust" = true ] && { [ "$EVENT" = merge_group ] || [ "$ALL_OS" = true ]; }; then other_os=true; fi
+          if [ "$DRAFT" = true ]; then rust=false other_os=false; fi
+          {
+            echo "crate=$crate"
+            echo "rust=$rust"
+            echo "other_os=$other_os"
+            echo "draft=$DRAFT"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # fmt, cargo-shear, clippy, the doctests and the docs, which build the same crate, in one job, and
+  # the fuzz targets (a workspace of their own in fuzz/, which only a fuzzing run needs nightly for).
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # Only main saves its caches, which pull requests restore.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            .
+            fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The iTunesDB parser reads whatever an iPod holds, so it has a fuzz target (CONTRIBUTING.md).
+      - name: Check the fuzz targets exist
+        run: |
+          if [ ! -f fuzz/Cargo.toml ]; then
+            echo "::error file=fuzz/Cargo.toml::No fuzz targets: cargo fuzz init, then a target for the iTunesDB parser (CONTRIBUTING.md#fuzzing)"
+            exit 1
+          fi
+      # The manifest's version is the release's, and the crate's: a release checks the tag against both.
+      - name: Check the manifest's version is the crate's
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')
+          manifest=$(jq -r .version locallibrary-plugin.json)
+          if [ "$crate" != "$manifest" ]; then
+            echo "::error file=locallibrary-plugin.json::version $manifest, but Cargo.toml says $crate"
+            exit 1
+          fi
+      - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      # Dependencies no code uses, from the manifests and sources alone (no build). Its exceptions
+      # go in [package.metadata.cargo-shear].
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-shear@1.14.0
+      - run: cargo shear
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+      # nextest doesn't run doctests.
+      - run: cargo test --doc --locked
+      - run: cargo doc-strict
+
+  # What's behind cfg(windows), cross-checked on Linux: clippy for the GNU target. The pre-push hook
+  # runs the same command (lefthook.yml).
+  clippy-windows:
+    name: clippy (Windows, cross)
+    needs: changes
+    if: needs.changes.outputs.clippy_windows == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-pc-windows-gnu
+      - run: cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+
+  # The tests under cargo-llvm-cov, held to the thresholds in .cargo/config.toml (`cargo coverage`),
+  # then the lines a pull request adds or changes, every one of which a test has to run
+  # (tools/coverage/patch.json), then the Hegel property tests alone, held to the same thresholds
+  # (`cargo hegel-coverage`): the properties have to reach what the whole suite does. The totals and
+  # the patch check are localnetwork's tools/coverage, so both repositories count the same way.
+  coverage:
+    needs: changes
+    if: needs.changes.outputs.coverage == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # localnetwork's commit whose tools/coverage counts the totals and the changed lines.
+      LOCALNETWORK_TOOLS: 883978813b843945be8bb9482fd642a573762971
+    steps:
+      # With the base the merge commit sits on, for the patch coverage.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-nextest@0.9.148,cargo-llvm-cov@0.9.4
+      # Into $RUNNER_TEMP, outside the checkout, so the patch check's diff doesn't see it. Node runs
+      # its TypeScript as it is.
+      - name: Fetch localnetwork's coverage tools
+        run: |
+          git init -q "$RUNNER_TEMP/localnetwork"
+          cd "$RUNNER_TEMP/localnetwork"
+          git sparse-checkout set tools/coverage
+          git fetch -q --depth 1 --filter=blob:none https://github.com/cutenode/localnetwork "$LOCALNETWORK_TOOLS"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: cargo coverage --json --summary-only --output-path target/coverage.json
+      # cargo-llvm-cov fails under a threshold without saying which, so this names it.
+      - if: ${{ !cancelled() && hashFiles('target/coverage.json') != '' }}
+        run: node "$RUNNER_TEMP/localnetwork/tools/coverage/cli.ts" totals target/coverage.json
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('target/coverage.json') != '' }}
+        run: cargo coverage-report --lcov --output-path target/lcov.info
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('target/lcov.info') != '' }}
+        name: Patch coverage
+        run: |
+          status=0
+          node "$RUNNER_TEMP/localnetwork/tools/coverage/cli.ts" patch target/lcov.info --base HEAD^1 --markdown "$RUNNER_TEMP/patch.md" || status=$?
+          { echo "## Patch coverage"; echo; cat "$RUNNER_TEMP/patch.md"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - if: ${{ !cancelled() }}
+        run: cargo hegel-coverage --json --summary-only --output-path target/coverage-hegel.json
+      - if: ${{ !cancelled() && hashFiles('target/coverage-hegel.json') != '' }}
+        run: node "$RUNNER_TEMP/localnetwork/tools/coverage/cli.ts" totals target/coverage-hegel.json
+      - if: ${{ !cancelled() }}
+        name: Coverage summary
+        run: |
+          totals() {
+            if [ -f "$2" ]; then
+              jq -r --arg tests "$1" '.data[0].totals | "| \($tests) | \([.lines, .functions, .regions]
+                | map("\(.percent * 100 | round / 100)% (\(.covered)/\(.count))") | join(" | ")) |"' "$2"
+            fi
+          }
+          {
+            echo "## Coverage"
+            echo
+            echo "Both are held to the thresholds in .cargo/config.toml."
+            echo
+            echo "| Tests | Lines | Functions | Regions |"
+            echo "| --- | ---: | ---: | ---: |"
+            totals All target/coverage.json
+            totals "Hegel property tests alone" target/coverage-hegel.json
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            target/coverage.json
+            target/coverage-hegel.json
+            target/lcov.info
+            target/nextest/ci/junit.xml
+            target/nextest/hegel/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # clippy, the doctests and the tests on macOS and Windows, without coverage (Linux's holds the
+  # thresholds). A merge queue group runs them, as localnetwork's does, so pull requests leave the
+  # organization's shared runners to the work about to land; the `all-os` label runs them earlier.
+  other-os:
+    needs: changes
+    if: needs.changes.outputs.other_os == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-nextest@0.9.148
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --doc --locked
+      - run: cargo nextest run --locked --no-fail-fast
+
+  # The oldest Rust the crate supports: its `rust-version`. Only what a release builds (the library
+  # and the program): the tests' dev-dependencies may need a newer Rust.
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.msrv == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Read rust-version
+        run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].rust_version // empty')
+          if [ -z "$msrv" ]; then
+            echo "::error file=Cargo.toml::No rust-version: set the oldest Rust the plugin builds with"
+            exit 1
+          fi
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$MSRV" --profile minimal
+      - run: cargo +"$MSRV" check --lib --bins --locked
+
+  # RustSec advisories, banned crates, licenses and where crates come from (deny.toml).
+  # scheduled.yml also checks advisories weekly, for ones published between pushes.
+  deny:
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny --locked check advisories bans licenses sources
+
+  # The workflows and Rust code, as localnetwork's codeql.yml analyses them (without a build). The
+  # ruleset holds pull requests to its results. Rust waits for the crate.
+  codeql:
+    name: Analyze (${{ matrix.language }})
+    needs: changes
+    if: needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.language == 'actions' || needs.changes.outputs.crate == 'true'
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        if: matrix.language == 'actions' || needs.changes.outputs.crate == 'true'
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        if: matrix.language == 'actions' || needs.changes.outputs.crate == 'true'
+        with:
+          category: /language:${{ matrix.language }}
+
+  # actionlint for mistakes in the workflows' syntax, expressions and shell (with shellcheck, which
+  # the runner has), and zizmor for security problems, offline: the online audits run weekly
+  # (scheduled.yml).
+  workflow-lint:
+    needs: changes
+    if: needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: zizmor@1.31.1
+      # actionlint has no action of its own. The runner has Go, and Go checks the module against its
+      # public checksum database.
+      - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - run: |
+          "$(go env GOPATH)/bin/actionlint"
+      - run: zizmor --offline --format github --config .github/zizmor.yml .github
+
+  # Spelling (typos, American English, with the repository's words in _typos.toml) over every
+  # file, and the links in the Markdown, offline: relative paths and their #anchors. The links to
+  # other sites are checked weekly (scheduled.yml).
+  text:
+    needs: changes
+    if: needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          lycheeVersion: v0.24.2
+          args: --offline --include-fragments --no-progress './**/*.md'
+          jobSummary: false
+
+  # Each commit a pull request adds follows Conventional Commits (committed.toml), as main's history
+  # does. Merges and git's `Revert "..."` commits are skipped, as commitlint skips them in
+  # localnetwork (committed alone would check them too).
+  commits:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: committed@1.1.12
+          fallback: cargo-binstall
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          failed=0
+          for sha in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if [[ $(git log -1 --format=%s "$sha") == [Rr]"evert "* ]]; then continue; fi
+            if ! git log -1 --format=%B "$sha" | committed --commit-file -; then
+              echo "::error::$sha: $(git log -1 --format=%s "$sha")"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # The check the ruleset requires. It fails when a job failed, was cancelled, or was skipped with
+  # work to do, or the run was a draft's, and passes otherwise (localnetwork's gate action, which
+  # says why it runs under `always()`).
+  passed:
+    name: CI passed
+    if: always()
+    needs: [changes, lint, clippy-windows, coverage, other-os, msrv, deny, codeql, workflow-lint, text, commits]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # To end cancelled when a newer run on the same commit cancelled this one.
+      actions: write
+    steps:
+      - uses: cutenode/localnetwork/.github/actions/gate@883978813b843945be8bb9482fd642a573762971
+        with:
+          needs: ${{ toJSON(needs) }}
+          work: ${{ toJSON(needs.changes.outputs) }}
+          draft: ${{ needs.changes.outputs.draft }}

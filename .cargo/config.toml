@@ -1,0 +1,18 @@
+# `cargo coverage`: the tests under cargo-llvm-cov, failing below these thresholds. CI runs it on
+# Linux; raise the thresholds to just under its numbers when coverage goes up. cargo-llvm-cov exits 1
+# under one without saying which, so CI's totals step reads them from here and names the miss (it's
+# localnetwork's tools/coverage, which reads this alias). Only the code that ships is measured: test
+# modules live in files of their own (`tests.rs`), left out by the regex, which takes either
+# separator: on Windows the report names files with backslashes.
+# `cargo hegel-coverage` runs it for the Hegel property tests alone (nextest's hegel profile picks
+# them), against the same thresholds, to show the code they never reach.
+# Every alias is a string, split on spaces (so no argument holds one): cargo concatenates an alias
+# written as an array with the same alias in a parent directory's config.
+[alias]
+coverage = "llvm-cov nextest --no-fail-fast --fail-under-lines 95.1 --fail-under-functions 93.9 --fail-under-regions 93.3 --ignore-filename-regex (^|[/\\\\])tests\\.rs$"
+hegel-coverage = "coverage --profile hegel"
+# `cargo coverage-report --lcov --output-path target/lcov.info`: another report of the profiles the
+# last `cargo coverage` run left, leaving out the same files, for the patch coverage check.
+coverage-report = "llvm-cov report --ignore-filename-regex (^|[/\\\\])tests\\.rs$"
+# `cargo doc-strict`: the docs as CI's lint job builds them, failing on any rustdoc warning.
+doc-strict = "doc --no-deps --locked --config build.rustdocflags=['-D','warnings']"

@@ -1,0 +1,7 @@
+# zizmor's configuration (see ci.yml's workflow-lint job), as localnetwork's. Other exceptions are
+# comments on the lines they cover.
+rules:
+  # zizmor asks for GitHub's `$/` self-repository syntax over `./`, but actionlint can't read it
+  # yet (rhysd/actionlint#711), and with it would stop checking the inputs these calls pass.
+  self-repository:
+    disable: true

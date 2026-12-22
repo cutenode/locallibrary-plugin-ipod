@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+# Hegel keeps failing examples here to replay them first next time.
+.hegel/
+# cargo-fuzz's build, what it finds and the corpus it grows (CI keeps the corpus in its cache).
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+.DS_Store
