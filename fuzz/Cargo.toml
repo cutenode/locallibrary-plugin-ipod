@@ -1,0 +1,19 @@
+[package]
+name = "locallibrary-plugin-ipod-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+locallibrary-plugin-ipod = { path = ".." }
+
+[[bin]]
+name = "header_len"
+path = "fuzz_targets/header_len.rs"
+test = false
+doc = false
+bench = false
