@@ -1,5 +1,5 @@
 {
-	"$schema": "../../crates/loclib-plugin/manifest.schema.json",
+	"$schema": "https://raw.githubusercontent.com/cutenode/localnetwork/main/crates/loclib-plugin/manifest.schema.json",
 	"id": "ipod",
 	"name": "iPod",
 	"version": "0.1.0",

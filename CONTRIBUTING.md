@@ -48,7 +48,7 @@ What CI runs, and how to run it here:
 | Coverage | `cargo coverage` (add `--open` for the HTML report) |
 | Hegel coverage | `cargo hegel-coverage` |
 | Patch coverage | see below |
-| Oldest Rust | `cargo +1.91 check --lib --bins --locked`, with the crate's `rust-version` |
+| Oldest Rust | `cargo +1.97 check --lib --bins --locked`, with the crate's `rust-version` |
 | Dependencies | `cargo deny --locked check advisories bans licenses sources` |
 | Spelling | `typos` |
 | TOML format | `taplo fmt --check` |
