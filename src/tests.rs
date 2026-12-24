@@ -22,23 +22,29 @@ fn ipod(dir: &Path, songs: &[S], lists: &[P]) {
 }
 
 /// Every page the source answers, from the first until one has no `next`, with `options` and the
-/// folders chosen `roots`.
+/// folders chosen `roots`. It waits for the plugin to stop before it returns: a property starts
+/// hundreds of plugins, and their pipes would otherwise outlast macOS's default of 256 open files.
 fn pages(options: Value, roots: &[&Path], scratch: Option<&Path>) -> Result<Vec<LibraryPage>, RpcError> {
     let host = FakeHost::start(MANIFEST, serve);
-    let (mut pages, mut cursor): (Vec<LibraryPage>, Option<String>) = (Vec::new(), None);
-    loop {
-        let req = json!({ "source": "itunesdb", "options": options, "roots": roots, "cursor": cursor, "context": { "scratch": scratch } });
-        let mut page: LibraryPage = host.request(method::READ_LIBRARY, &req)?;
-        if let (Some(blob), Some(scratch)) = (page.blob.take(), scratch) {
-            let text = std::fs::read_to_string(scratch.join(blob)).unwrap();
-            page = LibraryPage { next: page.next, ..serde_json::from_str::<LibraryPage>(&text).unwrap() };
+    let read = || {
+        let (mut pages, mut cursor): (Vec<LibraryPage>, Option<String>) = (Vec::new(), None);
+        loop {
+            let req = json!({ "source": "itunesdb", "options": options, "roots": roots, "cursor": cursor, "context": { "scratch": scratch } });
+            let mut page: LibraryPage = host.request(method::READ_LIBRARY, &req)?;
+            if let (Some(blob), Some(scratch)) = (page.blob.take(), scratch) {
+                let text = std::fs::read_to_string(scratch.join(blob)).unwrap();
+                page = LibraryPage { next: page.next, ..serde_json::from_str::<LibraryPage>(&text).unwrap() };
+            }
+            cursor = page.next.clone();
+            pages.push(page);
+            if cursor.is_none() {
+                return Ok(pages);
+            }
         }
-        cursor = page.next.clone();
-        pages.push(page);
-        if cursor.is_none() {
-            return Ok(pages);
-        }
-    }
+    };
+    let pages = read();
+    host.stop();
+    pages
 }
 
 #[test]
@@ -59,6 +65,7 @@ fn an_ipods_songs_and_playlists_by_their_files() {
         P { name: "Videos".into(), songs: vec![3], ..P::default() },
         P { name: "Top Rated".into(), songs: vec![1], smart: true, nested: true, ..P::default() },
         P { name: "Hard/Fast".into(), songs: vec![2], ..P::default() },
+        P { name: " ".into(), songs: vec![1], ..P::default() },
     ];
     ipod(root, &songs, &lists);
     // The iPod found from its music folder, or named.
@@ -78,7 +85,10 @@ fn an_ipods_songs_and_playlists_by_their_files() {
         assert_eq!(page.tracks[0].artist, "DJ小女孩");
         assert_eq!(page.tracks[0].year, 2007);
         let lists: Vec<_> = page.playlists.iter().map(|p| (p.path.as_str(), p.tracks.len())).collect();
-        assert_eq!(lists, [("CN Club", 2), ("cn club (2)", 1), ("Top Rated", 1), ("Hard/Fast", 1)]);
+        assert_eq!(
+            lists,
+            [("CN Club", 2), ("cn club (2)", 1), ("Top Rated", 1), ("Hard/Fast", 1), ("Untitled playlist", 1)]
+        );
         assert_eq!(page.playlists[0].tracks[0], root.join("iPod_Control/Music/F01/WXYZ.m4a"));
         assert_eq!(
             page.warnings,
@@ -353,6 +363,8 @@ fn prop_a_cursor_reads_from_its_song_or_is_refused(tc: TestCase) {
     let host = FakeHost::start(MANIFEST, serve);
     let req = json!({ "source": "itunesdb", "options": {}, "roots": [dir.path()], "cursor": cursor });
     let answered = host.request::<LibraryPage>(method::READ_LIBRARY, &req);
+    // Stopped before the next case starts its own, as `pages` does.
+    host.stop();
     match (from_cursor(&cursor), answered) {
         (None, Err(e)) => assert!(e.message.contains("isn't a cursor"), "{e:?}"),
         (Some((_, began)), Err(e)) if began != stamp => {
