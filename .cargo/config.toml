@@ -9,7 +9,7 @@
 # Every alias is a string, split on spaces (so no argument holds one): cargo concatenates an alias
 # written as an array with the same alias in a parent directory's config.
 [alias]
-coverage = "llvm-cov nextest --no-fail-fast --fail-under-lines 95.1 --fail-under-functions 93.9 --fail-under-regions 93.3 --ignore-filename-regex (^|[/\\\\])tests\\.rs$"
+coverage = "llvm-cov nextest --no-fail-fast --fail-under-lines 97.2 --fail-under-functions 94.5 --fail-under-regions 93.6 --ignore-filename-regex (^|[/\\\\])tests\\.rs$"
 hegel-coverage = "coverage --profile hegel"
 # `cargo coverage-report --lcov --output-path target/lcov.info`: another report of the profiles the
 # last `cargo coverage` run left, leaving out the same files, for the patch coverage check.
