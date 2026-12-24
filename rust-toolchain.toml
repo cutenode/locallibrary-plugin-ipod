@@ -3,6 +3,6 @@
 # rustfmt are clean. The oldest supported Rust is the crate's `rust-version`; CI's msrv job checks
 # it still builds with that.
 [toolchain]
-channel = "1.96.1"
+channel = "1.100.1"
 components = ["clippy", "llvm-tools", "rustfmt"]
 profile = "minimal"

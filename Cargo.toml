@@ -1,0 +1,20 @@
+[package]
+name = "locallibrary-plugin-ipod"
+description = "A locallibrary plugin that reads a click-wheel iPod's songs, tags, ratings and playlists from its iTunesDB, to build drives from"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/cutenode/locallibrary-plugin-ipod"
+publish = false
+
+[dependencies]
+loclib-plugin = { git = "https://github.com/cutenode/localnetwork", version = "0.1.0" }
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+hegeltest = { version = "=0.50.1", features = ["static-engine"] }
+loclib-plugin = { git = "https://github.com/cutenode/localnetwork", features = ["test-util"] }
+tempfile = "3"

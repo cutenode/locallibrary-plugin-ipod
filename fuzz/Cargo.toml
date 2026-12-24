@@ -1,0 +1,26 @@
+[package]
+name = "locallibrary-plugin-ipod-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.locallibrary-plugin-ipod]
+path = ".."
+
+# Its own workspace, so the crate's builds, lints and Cargo.lock never see it: the targets need
+# nightly and libFuzzer (CONTRIBUTING.md#fuzzing).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "itunesdb"
+path = "fuzz_targets/itunesdb.rs"
+test = false
+doc = false
+bench = false
